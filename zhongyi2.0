@@ -1,0 +1,189 @@
+import logging
+import sys
+import torch
+import os
+import glob
+
+# 确保输出立即刷新
+sys.stdout.flush()
+
+from langchain_community.document_loaders import DirectoryLoader,TextLoader,Docx2txtLoader
+from langchain_huggingface import HuggingFaceEmbeddings,HuggingFacePipeline
+from langchain_text_splitters import  RecursiveCharacterTextSplitter
+from langchain_community.vectorstores import FAISS
+from langchain_core.prompts import PromptTemplate
+from langchain_classic.chains import RetrievalQA
+from transformers import  AutoModelForCausalLM, AutoTokenizer, pipeline
+
+
+logging.basicConfig(stream=sys.stdout, level=logging.INFO)
+logging.getLogger().addHandler(logging.StreamHandler(stream=sys.stdout))
+
+print("=" * 50, flush=True)
+print("脚本开始运行...", flush=True)
+print("=" * 50, flush=True)
+
+MODEL_PATH="/root/autodl-tmp/.autodl/Rag/Qwen/Qwen2___5-7B-Instruct"
+Embedding_Path="/root/autodl-tmp/.autodl/Rag/BAAI/bge-base-zh-v1.5"
+Persist_dir="langchain_faiss_index"
+
+print("加载HuggingFace模型（这可能需要几分钟）...")
+tokenizer=AutoTokenizer.from_pretrained(MODEL_PATH,trust_remote_code=True)
+model=AutoModelForCausalLM.from_pretrained(
+    MODEL_PATH,
+    device_map="auto",
+    torch_dtype=torch.float16,
+    trust_remote_code=True
+)
+pipe=pipeline(
+    "text-generation",
+    model=model,
+    tokenizer=tokenizer,
+    max_new_tokens=2048,
+    temperature=0.01,
+    do_sample=False,
+    repetition_penalty=1.1
+)
+llm=HuggingFacePipeline(pipeline=pipe)
+print("LLM初始化完成")
+
+print("初始化嵌入模型...")
+embeddings = HuggingFaceEmbeddings(
+    model_name="/root/autodl-tmp/.autodl/Rag/BAAI/bge-base-zh-v1.5",
+    model_kwargs={'device':'cuda' if torch.cuda.is_available() else 'cpu'}
+)
+print("嵌入模型初始化完成")
+vectorstore=None
+if os.path.exists(Persist_dir) and os.path.isdir(Persist_dir):
+    print(f"发现已存在的索引 '{Persist_dir}'，正在加载...")
+    try:
+        vectorstore=FAISS.load_local(Persist_dir,embeddings,allow_dangerous_deserialization=True)
+        print("索引加载完成")
+    except Exception as e:
+        print(f"加载索引失败: {e}")
+
+if vectorstore is None:
+    print("未找到索引或加载失败，开始重新构建...")
+    
+    documents = []
+    # 检查索引是否已存在
+    doc_dir="./documents"
+    if not os.path.exists(doc_dir):
+        os.makedirs(doc_dir)
+        print(f"创建了目录 {doc_dir}，请放入文件后重试")
+        sys.exit(1)
+    try:
+        txt_loader=DirectoryLoader(doc_dir,glob="**/*.txt",loader_cls=TextLoader,show_progress=True)
+        documents.extend(txt_loader.load())
+
+        docx_loader=DirectoryLoader(doc_dir,glob="**/*.docx",loader_cls=Docx2txtLoader,show_progress=True)
+        documents.extend(docx_loader.load())
+
+        if not documents:
+            print("错误: documents 目录下没有找到 .txt 或 .docx 文件")
+            sys.exit(1)
+
+        
+        text_splitter=RecursiveCharacterTextSplitter(
+            chunk_size=300,
+            chunk_overlap=50,
+            separators=[
+                "\n\n", "\n", 
+                "。 ", "。", 
+                "！", "!", 
+                "？", "?", 
+                "；", ";", 
+                ". ", " ", ""
+            ],
+            keep_separator=True
+        )
+        split_docs=text_splitter.split_documents(documents)
+        print(f"切分完成，共生成 {len(split_docs)} 个文档块")
+        vectorstore=FAISS.from_documents(split_docs,embeddings)
+        vectorstore.save_local(Persist_dir)
+    except Exception as e:
+        print(f"构建索引时出错: {e}")
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)
+template = """Use the following pieces of context to answer the question at the end. 
+If you don't know the answer, just say that you don't know, don't try to make up an answer.
+
+Context:
+{context}
+
+Question:
+{question}
+
+Answer:"""
+
+QA_CHAIN_PROMPT = PromptTemplate.from_template(template)
+qa_chain=RetrievalQA.from_chain_type(
+    llm=llm,
+    retriever=vectorstore.as_retriever(search_kwargs={"k":5}),
+    chain_type_kwargs={"prompt":QA_CHAIN_PROMPT},
+    return_source_documents=True
+)
+   
+
+
+# 连续问答循环
+print("\n" + "=" * 50)
+print("开始交互式问答（输入 'quit'、'exit' 或 '退出' 退出）")
+print("=" * 50 + "\n")
+
+while True:
+    try:
+        # 获取用户输入
+        query = input("请输入您的问题: ").strip()
+        
+        # 检查退出命令
+        if query.lower() in ['quit', 'exit', '退出', 'q']:
+            print("\n感谢使用，再见！")
+            break
+        
+        if not query:
+            print("请输入有效的问题")
+            continue
+        
+        # 执行查询
+        print("\n正在思考...")
+        result_with_score=vectorstore.similarity_search_with_score(query,k=5)
+
+        
+        # 先使用retriever获取相关文档和相似度分数
+        result=qa_chain.invoke({"query":query})
+        response_text=result["result"]
+        
+        # 显示结果
+        print("\n" + "=" * 50)
+        print("回答:")
+        print("=" * 50)
+        print(response_text)
+        print("=" * 50)
+        
+        # 显示相似度分数和源文档
+        if result_with_score:
+            print("\n相关文档片段及相似度分数 (FAISS L2 Distance - 越小越好):")
+            print("-" * 50)
+            for i, (doc, score) in enumerate(result_with_score, 1):
+                # 处理文本长度，防止刷屏
+                content_preview = doc.page_content.replace('\n', ' ')
+                if len(content_preview) > 300:
+                    content_preview = content_preview[:300] + "..."
+                
+                # 获取源文件路径
+                source = doc.metadata.get('source', '未知来源')
+                
+                print(f"[{i}] 分数: {score:.4f} | 来源: {os.path.basename(source)}")
+                print(f"内容: {content_preview}")
+                print("-" * 50)
+        print()
+
+    except KeyboardInterrupt:
+        print("\n程序被中断。")
+        break
+    except Exception as e:
+        print(f"发生错误: {e}")
+        import traceback
+        traceback.print_exc()
